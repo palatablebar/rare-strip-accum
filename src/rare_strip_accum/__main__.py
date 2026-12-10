@@ -14,7 +14,7 @@ def _resolve_default_args(argv: Sequence[str] | None) -> list[str]:
     if raw:
         return raw
     default_cmd = os.environ.get("RARE_STRIP_DEFAULT_CMD", "demo").strip()
-    if default_cmd in {"demo", "bench", "fault-replay", "serve"}:
+    if default_cmd in {"demo", "bench", "fault-replay", "warning-replay", "serve"}:
         return [default_cmd]
     return ["demo"]
 

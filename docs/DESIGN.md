@@ -58,4 +58,5 @@ Layer 5: strip_order_probe          (五态数值对拍验证 + tracemalloc O(N)
 
 1. **动态异构微批拼包对齐**：可在 `mixer_stage_intake` 中扩展按级采样周期权重自适应切分微批的打包器，下游 `cascade_shard_sum` 的定点可加性天然保证任意拼包结果一致。
 2. **双版本灰度影子回滚隔离**：可在 `RareStripPipeline` 中挂载并行影子 `CascadeShardSumService` + `OrganicRatioStepService` 实例，共享只读输入流，仅在通过偏差阈值校验后切换主版本。
-3. **自适应离群分片降权与增量对账快照**：可在 `EmulsionDriftGateService` 中引入连续平滑降权曲线与增量差异快照，平滑过渡轻度乳化波动并降低全量检查点序列化开销。
+3. **自适应离群分片降权与增量对账快照（已落地）**：`EmulsionDriftGateService` 在硬隔离之外新增按阶段独立的连续平滑降权曲线 `smooth_attenuation`（浊度/分相时间/严重度对数三条带取最小值，`smoothstep`/`linear` 可选），产出 `EmulsionGateDecision.control_weights`（绝对 `[0,1]` 权重，**不做跨阶段归一化**）；`OrganicRatioStepService.flush_step(control_weights=...)` 用同一权重同时缩放 O/A 与酸流步进，极端浊度/硬隔离级权重为 `0`，相邻级凭自身读数 Full authority 独立调节；零梯度稳态槽显式 `held_stages` 保持设定。`RareStripPipeline.submit_segment(..., shard_count, concurrent)` 与 HTTP `shard_count/concurrent_shards` 提供"整批 vs 并发拆批"的同段等价入口：分片经纯函数 `reduce_features` 并发归约、`merge_shard_deltas` 整数合并、单次闸门裁决、单次步进，配合步进服务内部 RLock 保证并发一致。未刷盘微批窗口（定点梯度和/计数/批次数）随每个检查点写入 `cascade_checkpoints.pending_json`，重开管线时 `restore_pending_state` 精确恢复，使预警期中断续跑与连续运行逐位一致；`tests/test_emulsion_warning_requirements.py` 与 `python -m rare_strip_accum warning-replay` 固化上述不变量。
+4. **增量对账快照**：后续可在当前 `pending_json` 基础上增加窗口级差异摘要与增量检查点校验，进一步降低全量检查点序列化开销。

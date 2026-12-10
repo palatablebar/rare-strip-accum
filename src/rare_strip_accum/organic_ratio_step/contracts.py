@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -96,6 +96,14 @@ class RatioUpdateResult:
     updated_stages: dict[int, StageControlParams]
     skipped_quarantined_stages: tuple[int, ...]
     mean_gradients: dict[int, float]
+    # Per-stage absolute emulsion-warning scale actually applied to this step
+    # (1.0 = full correction authority, 0.0 = fence closed). Both O/A and acid
+    # flow increments are multiplied by the same stage-local weight.
+    warning_weights: dict[int, float] = field(default_factory=dict)
+    # Stages whose reading carried no control signal (zero mean gradient, e.g. a
+    # flat steady-state tank at target) or whose warning weight closed the fence;
+    # their previous setpoints are preserved exactly.
+    held_stages: tuple[int, ...] = ()
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -108,4 +116,9 @@ class RatioUpdateResult:
             "clip_factor": self.clip_factor,
             "updated_stage_count": len(self.updated_stages),
             "skipped_quarantined_stages": list(self.skipped_quarantined_stages),
+            "warning_weights": {
+                str(sid): round(float(weight), 12)
+                for sid, weight in sorted(self.warning_weights.items())
+            },
+            "held_stages": list(self.held_stages),
         }

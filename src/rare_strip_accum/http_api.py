@@ -108,6 +108,25 @@ class RareStripRouter:
         watermark_ms = int(watermark) if watermark is not None else None
         force_flush = bool(payload.get("force_flush", False))
 
+        # Optional segment-level concurrent shard reduction. When shard_count > 1 the
+        # samples are treated as one segment: shards are reduced (optionally in a thread
+        # pool), merged by exact integer addition, gated once, and stepped once, giving
+        # the same setpoints as a single whole-batch submission.
+        shard_count = int(payload.get("shard_count", 1) or 1)
+        concurrent_shards = bool(payload.get("concurrent_shards", False))
+        if shard_count > 1:
+            # A segment submission is one canonical correction window: merge the shards
+            # and flush a single deterministic step.
+            result = self._pipeline.submit_segment(
+                batch_key,
+                samples,
+                watermark_ms=watermark_ms,
+                shard_count=shard_count,
+                concurrent=concurrent_shards,
+                force_flush=True,
+            )
+            return HTTPStatus.OK, result
+
         result = self._pipeline.submit_stage_batch(
             batch_key=batch_key,
             samples=samples,

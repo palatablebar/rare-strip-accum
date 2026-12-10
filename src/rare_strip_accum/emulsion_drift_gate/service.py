@@ -18,6 +18,7 @@ class EmulsionDriftGateService:
 
     def __init__(self, rule: EmulsionGateRule | None = None) -> None:
         self._rule = rule or EmulsionGateRule()
+        self._validate_rule(self._rule)
 
     @property
     def rule(self) -> EmulsionGateRule:
@@ -26,7 +27,113 @@ class EmulsionDriftGateService:
     def update_rule(self, rule: EmulsionGateRule) -> None:
         if rule.temperature <= 0.0:
             raise ValueError("EmulsionGateRule.temperature must be strictly positive")
+        self._validate_rule(rule)
         self._rule = rule
+
+    @staticmethod
+    def smooth_attenuation(
+        value: float,
+        onset: float,
+        extreme: float,
+        curve: str = "smoothstep",
+    ) -> float:
+        """Monotone bounded warning weight in ``[0, 1]``.
+
+        Returns ``1`` at/below ``onset`` (full correction authority), ``0`` at/above
+        ``extreme`` (hard fence), and a continuous smooth/linear fade in between.
+        Pure arithmetic on finite scalars, so it is immune to exponential overflow.
+        """
+        if not (math.isfinite(value) and math.isfinite(onset) and math.isfinite(extreme)):
+            raise ValueError("warning band thresholds and value must be finite")
+        if onset < 0.0 or extreme < 0.0:
+            raise ValueError("warning band thresholds must be non-negative")
+        if extreme < onset:
+            raise ValueError("extreme endpoint must be >= warning onset")
+        if extreme == onset:
+            # Degenerate step band: at/below the onset keeps full authority.
+            return 1.0 if value <= onset else 0.0
+        if value <= onset:
+            return 1.0
+        if value >= extreme:
+            return 0.0
+        x = (value - onset) / (extreme - onset)
+        if curve == "linear":
+            fade = x
+        elif curve == "smoothstep":
+            fade = x * x * (3.0 - 2.0 * x)
+        else:
+            raise ValueError(f"Unknown warning curve: {curve!r}")
+        return max(0.0, min(1.0, 1.0 - fade))
+
+    def control_weight_for_assessment(
+        self,
+        assessment: StageRiskAssessment,
+        rule: EmulsionGateRule | None = None,
+    ) -> float:
+        """Absolute per-stage warning scale for O/A and acid-flow updates.
+
+        The weight is computed only from this stage's own readings and rule band, so
+        an extreme emulsion stage can never suppress its next stage's independent
+        adjustment. A hard-quarantined stage always receives exactly ``0.0``.
+        """
+        active_rule = rule or self._rule
+        if assessment.is_quarantined:
+            return 0.0
+        turb_weight = self.smooth_attenuation(
+            assessment.mean_turbidity_ntu,
+            active_rule.warning_turbidity_ntu,
+            active_rule.extreme_turbidity_ntu,
+            active_rule.warning_curve,
+        )
+        sep_weight = self.smooth_attenuation(
+            assessment.mean_phase_sep_sec,
+            active_rule.warning_phase_sep_sec,
+            active_rule.extreme_phase_sep_sec,
+            active_rule.warning_curve,
+        )
+        logit_weight = self.smooth_attenuation(
+            assessment.severity_logit,
+            active_rule.warning_logit_threshold,
+            active_rule.emulsion_logit_threshold,
+            active_rule.warning_curve,
+        )
+        return min(turb_weight, sep_weight, logit_weight)
+
+    def warning_control_weights(
+        self,
+        decision: EmulsionGateDecision,
+        rule: EmulsionGateRule | None = None,
+    ) -> dict[int, float]:
+        """Resolve the absolute ``[0, 1]`` control weight for every assessed stage."""
+        active_rule = rule or self._rule
+        if decision.control_weights:
+            return {sid: float(w) for sid, w in decision.control_weights.items()}
+        return {
+            sid: self.control_weight_for_assessment(assessment, active_rule)
+            for sid, assessment in decision.assessments.items()
+        }
+
+    def warning_weight(
+        self,
+        decision: EmulsionGateDecision,
+        stage_id: int,
+        rule: EmulsionGateRule | None = None,
+    ) -> float:
+        """Return the independent warning control weight for one stage."""
+        weights = self.warning_control_weights(decision, rule)
+        return float(weights.get(stage_id, 1.0))
+
+    def apply_warning_control(
+        self,
+        stage_gradients: Mapping[int, float],
+        decision: EmulsionGateDecision,
+    ) -> dict[int, float]:
+        """Scale each stage gradient by its own absolute warning control weight."""
+        weights = self.warning_control_weights(decision)
+        return {
+            sid: float(stage_gradients[sid]) * weights.get(sid, 1.0)
+            for sid in sorted(stage_gradients)
+        }
 
     def normalize_extreme_logits(
         self,
@@ -58,6 +165,7 @@ class EmulsionDriftGateService:
         active_rule = rule or self._rule
         if active_rule.temperature <= 0.0:
             raise ValueError("temperature must be strictly positive")
+        self._validate_rule(active_rule)
 
         active_stages = [
             (sid, acc)
@@ -73,6 +181,7 @@ class EmulsionDriftGateService:
                 healthy_stage_weights={},
                 max_severity_logit=0.0,
                 risk_entropy=0.0,
+                control_weights={},
             )
 
         raw_logits: list[float] = []
@@ -105,9 +214,12 @@ class EmulsionDriftGateService:
                 healthy_weights[sid] = weight
 
         assessments: dict[int, StageRiskAssessment] = {}
+        control_weights: dict[int, float] = {}
         for idx, (sid, acc) in enumerate(active_stages):
             reason = stage_reasons[sid]
-            assessments[sid] = StageRiskAssessment(
+            is_quarantined = bool(reason)
+            # Build a provisional assessment first so the curve sees its final fields.
+            assessment_kwargs = dict(
                 stage_id=sid,
                 active_count=acc.active_count,
                 mean_phase_sep_sec=acc.mean_phase_sep_sec(),
@@ -116,8 +228,14 @@ class EmulsionDriftGateService:
                 severity_logit=raw_logits[idx],
                 risk_attention_weight=risk_weights[idx],
                 healthy_update_weight=healthy_weights.get(sid, 0.0),
-                is_quarantined=bool(reason),
+                is_quarantined=is_quarantined,
                 quarantine_reason=reason,
+            )
+            provisional = StageRiskAssessment(**assessment_kwargs)
+            control_weight = self.control_weight_for_assessment(provisional, active_rule)
+            control_weights[sid] = control_weight
+            assessments[sid] = StageRiskAssessment(
+                **assessment_kwargs, control_weight=control_weight
             )
 
         return EmulsionGateDecision(
@@ -128,6 +246,7 @@ class EmulsionDriftGateService:
             healthy_stage_weights=healthy_weights,
             max_severity_logit=max(raw_logits),
             risk_entropy=risk_entropy,
+            control_weights=control_weights,
         )
 
     def filter_healthy_gradients(
@@ -176,3 +295,27 @@ class EmulsionDriftGateService:
     def _compute_entropy(self, weights: Sequence[float]) -> float:
         terms = [-w * math.log(w) for w in weights if w > 0.0]
         return math.fsum(terms) if terms else 0.0
+
+    def _validate_rule(self, rule: EmulsionGateRule) -> None:
+        if rule.temperature <= 0.0:
+            raise ValueError("EmulsionGateRule.temperature must be strictly positive")
+        if rule.warning_curve not in {"linear", "smoothstep"}:
+            raise ValueError("warning_curve must be 'linear' or 'smoothstep'")
+        if rule.warning_turbidity_ntu < 0.0 or rule.extreme_turbidity_ntu < 0.0:
+            raise ValueError("turbidity warning band thresholds must be non-negative")
+        if rule.warning_phase_sep_sec < 0.0 or rule.extreme_phase_sep_sec < 0.0:
+            raise ValueError("phase-sep warning band thresholds must be non-negative")
+        if rule.extreme_turbidity_ntu < rule.warning_turbidity_ntu:
+            raise ValueError("extreme_turbidity_ntu must be >= warning_turbidity_ntu")
+        if rule.extreme_phase_sep_sec < rule.warning_phase_sep_sec:
+            raise ValueError("extreme_phase_sep_sec must be >= warning_phase_sep_sec")
+        if rule.warning_logit_threshold > rule.emulsion_logit_threshold:
+            raise ValueError(
+                "warning_logit_threshold must be <= emulsion_logit_threshold"
+            )
+        for name in (
+            "phase_sep_baseline_sec", "max_phase_sep_sec", "turbidity_baseline_ntu",
+            "max_turbidity_ntu", "target_oa_ratio",
+        ):
+            if not math.isfinite(float(getattr(rule, name))):
+                raise ValueError(f"{name} must be finite")

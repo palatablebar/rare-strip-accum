@@ -8,7 +8,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator, Mapping
+from typing import Any, Iterator, Mapping
 
 from ..acid_molar_align.contracts import AlignRule
 from ..cascade_shard_sum.contracts import BatchFixedDelta, CascadeReduceSnapshot, StageFixedAccumulator
@@ -37,7 +37,12 @@ _SCHEMA_SQL = (
     "CREATE TABLE IF NOT EXISTS cascade_checkpoints (checkpoint_id INTEGER PRIMARY KEY AUTOINCREMENT, "
     "revision INTEGER NOT NULL UNIQUE, rule_version TEXT NOT NULL, watermark_ms INTEGER NOT NULL, "
     "step_index INTEGER NOT NULL, state_digest TEXT NOT NULL, accumulators_json TEXT NOT NULL, "
-    "params_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL)",
+    "params_json TEXT NOT NULL, pending_json TEXT NOT NULL DEFAULT '{}', created_at_ms INTEGER NOT NULL)",
+)
+
+# Columns added after the initial snapshot; applied idempotently to older database files.
+_MIGRATION_SQL = (
+    "ALTER TABLE cascade_checkpoints ADD COLUMN pending_json TEXT NOT NULL DEFAULT '{}'",
 )
 
 
@@ -56,6 +61,12 @@ class ExtractCkptStoreService:
                 self._conn.execute(f"PRAGMA {pragma}")
             for ddl in _SCHEMA_SQL:
                 self._conn.execute(ddl)
+            for migration in _MIGRATION_SQL:
+                try:
+                    self._conn.execute(migration)
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column name" not in str(exc):
+                        raise
             if self._conn.execute("SELECT COUNT(*) FROM extract_rules").fetchone()[0] == 0:
                 self.register_rule_bundle(ExtractRuleBundle.default_v1(), activate=True)
 
@@ -125,6 +136,7 @@ class ExtractCkptStoreService:
         self, batch_key: str, expected_revision: int, payload_digest: str, delta: BatchFixedDelta,
         snapshot: CascadeReduceSnapshot, params: Mapping[int, StageControlParams], step_index: int,
         watermark_ms: int, active_count: int, masked_count: int, quarantined_count: int,
+        pending_state: Mapping[str, Any] | None = None,
     ) -> CommitReceipt:
         """Atomically record an idempotent stage batch commit with optimistic locking."""
         now_ms = int(time.time() * 1000)
@@ -146,7 +158,7 @@ class ExtractCkptStoreService:
                     json.dumps(delta.to_dict(), sort_keys=True), now_ms,
                 ),
             )
-            self._insert_checkpoint(conn, next_rev, snapshot.rule_version, watermark_ms, step_index, snapshot.state_digest, snapshot.stage_accumulators, params, now_ms)
+            self._insert_checkpoint(conn, next_rev, snapshot.rule_version, watermark_ms, step_index, snapshot.state_digest, snapshot.stage_accumulators, params, now_ms, pending_state)
             return CommitReceipt(batch_key, next_rev, False, snapshot.rule_version, snapshot.state_digest)
 
     def get_commit(self, batch_key: str) -> StageCommitRecord | None:
@@ -157,6 +169,7 @@ class ExtractCkptStoreService:
     def mark_batch_retracted(
         self, batch_key: str, expected_revision: int, snapshot: CascadeReduceSnapshot,
         params: Mapping[int, StageControlParams], step_index: int, watermark_ms: int,
+        pending_state: Mapping[str, Any] | None = None,
     ) -> int:
         """Mark a committed batch as RETRACTED and persist a new checkpoint revision."""
         now_ms = int(time.time() * 1000)
@@ -168,7 +181,7 @@ class ExtractCkptStoreService:
             if cur.rowcount == 0:
                 raise LookupError(f"Commit {batch_key} not found or already retracted")
             next_rev = current_rev + 1
-            self._insert_checkpoint(conn, next_rev, snapshot.rule_version, watermark_ms, step_index, snapshot.state_digest, snapshot.stage_accumulators, params, now_ms)
+            self._insert_checkpoint(conn, next_rev, snapshot.rule_version, watermark_ms, step_index, snapshot.state_digest, snapshot.stage_accumulators, params, now_ms, pending_state)
             return next_rev
 
     def rollback_to_version(self, target_rule_version: str) -> RollbackReceipt:
@@ -185,8 +198,8 @@ class ExtractCkptStoreService:
             prior = conn.execute("SELECT * FROM cascade_checkpoints WHERE rule_version = ? ORDER BY revision DESC LIMIT 1", (target_rule_version,)).fetchone()
             next_rev = self._current_rev(conn) + 1
             base = self._row_to_checkpoint(prior) if prior is not None else CascadeCheckpointRecord(0, target_rule_version, 0, 0, "empty", {}, {}, now_ms)
-            self._insert_checkpoint(conn, next_rev, target_rule_version, base.watermark_ms, base.step_index, base.state_digest, base.stage_accumulators, base.stage_params, now_ms)
-            restored = CascadeCheckpointRecord(next_rev, target_rule_version, base.watermark_ms, base.step_index, base.state_digest, base.stage_accumulators, base.stage_params, now_ms)
+            self._insert_checkpoint(conn, next_rev, target_rule_version, base.watermark_ms, base.step_index, base.state_digest, base.stage_accumulators, base.stage_params, now_ms, base.pending_state)
+            restored = CascadeCheckpointRecord(next_rev, target_rule_version, base.watermark_ms, base.step_index, base.state_digest, base.stage_accumulators, base.stage_params, now_ms, base.pending_state)
             return RollbackReceipt(prev_version, target_rule_version, next_rev, restored)
 
     def list_audit_commits(self, limit: int = 50) -> list[StageCommitRecord]:
@@ -198,14 +211,18 @@ class ExtractCkptStoreService:
         self, conn: sqlite3.Connection, revision: int, rule_version: str, watermark_ms: int,
         step_index: int, state_digest: str, accumulators: Mapping[int, StageFixedAccumulator],
         params: Mapping[int, StageControlParams], now_ms: int,
+        pending_state: Mapping[str, Any] | None = None,
     ) -> None:
+        pending_payload = json.dumps(dict(pending_state or {}), sort_keys=True)
         conn.execute(
             "INSERT INTO cascade_checkpoints (revision, rule_version, watermark_ms, step_index, "
-            "state_digest, accumulators_json, params_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "state_digest, accumulators_json, params_json, pending_json, created_at_ms) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 revision, rule_version, watermark_ms, step_index, state_digest,
                 json.dumps({str(k): v.to_dict() for k, v in sorted(accumulators.items())}, sort_keys=True),
-                json.dumps({str(k): v.to_dict() for k, v in sorted(params.items())}, sort_keys=True), now_ms,
+                json.dumps({str(k): v.to_dict() for k, v in sorted(params.items())}, sort_keys=True),
+                pending_payload, now_ms,
             ),
         )
 
@@ -225,10 +242,16 @@ class ExtractCkptStoreService:
         )
 
     def _row_to_checkpoint(self, row: sqlite3.Row) -> CascadeCheckpointRecord:
+        pending_raw = row["pending_json"] if "pending_json" in row.keys() else "{}"
+        try:
+            pending_state = json.loads(pending_raw or "{}")
+        except (json.JSONDecodeError, TypeError):
+            pending_state = {}
         return CascadeCheckpointRecord(
             int(row["revision"]), str(row["rule_version"]), int(row["watermark_ms"]),
             int(row["step_index"]), str(row["state_digest"]),
             {int(k): StageFixedAccumulator.from_dict(v) for k, v in json.loads(row["accumulators_json"]).items()},
             {int(k): StageControlParams.from_dict(v) for k, v in json.loads(row["params_json"]).items()},
             int(row["created_at_ms"]),
+            dict(pending_state) if isinstance(pending_state, dict) else {},
         )

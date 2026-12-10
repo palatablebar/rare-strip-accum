@@ -35,6 +35,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Verify 5-way parity, late retraction, duplicate replay, and rollback isolation",
     )
 
+    sub.add_parser(
+        "warning-replay",
+        help="Verify emulsion-warning modulated control, concurrent split parity, and resume equivalence",
+    )
+
     serve_p = sub.add_parser("serve", help="Start the pure-stdlib HTTP API server")
     serve_p.add_argument("--host", default="0.0.0.0", help="Bind host address")
     serve_p.add_argument("--port", type=int, default=8000, help="Bind port")
@@ -104,6 +109,14 @@ def run_fault_replay() -> dict[str, object]:
         pipeline.close()
 
 
+def run_warning_replay() -> dict[str, object]:
+    pipeline = RareStripPipeline(db_path=":memory:")
+    try:
+        return pipeline.run_warning_replay()
+    finally:
+        pipeline.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -120,6 +133,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "fault-replay":
         result = run_fault_replay()
+        print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0 if result["all_checks_passed"] else 1
+
+    if args.command == "warning-replay":
+        result = run_warning_replay()
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
         return 0 if result["all_checks_passed"] else 1
 

@@ -80,6 +80,10 @@ class CascadeCheckpointRecord:
     stage_accumulators: dict[int, StageFixedAccumulator]
     stage_params: dict[int, StageControlParams]
     created_at_ms: int
+    # Unflushed micro-batch control window (fixed-point gradient sums/counts and
+    # pending batch count). Restored after an interruption so resume reproduces the
+    # exact same flush as a continuous run. Empty dict when the window was flushed.
+    pending_state: dict[str, Any] | None = None
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -87,6 +91,7 @@ class CascadeCheckpointRecord:
             "watermark_ms": self.watermark_ms, "step_index": self.step_index,
             "state_digest": self.state_digest, "stage_count": len(self.stage_accumulators),
             "param_count": len(self.stage_params), "created_at_ms": self.created_at_ms,
+            "pending_batches": int((self.pending_state or {}).get("micro_batches_pending", 0)),
         }
 
 
